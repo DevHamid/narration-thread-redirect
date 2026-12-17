@@ -15,8 +15,21 @@ import json
 import os
 import time
 
-TARGET_CHAT_ID = os.environ.get("NARRATION_TARGET_CHAT_ID", "-1003628710660")
-TARGET_THREAD_ID = os.environ.get("NARRATION_TARGET_THREAD_ID", "59539")
+def _setting(name, default=""):
+    """Env var wins; otherwise an untracked local.json next to this file."""
+    value = os.environ.get(name)
+    if value:
+        return value
+    try:
+        with open(os.path.join(os.path.dirname(__file__), "local.json")) as f:
+            return str(json.load(f).get(name, default))
+    except Exception:
+        return default
+
+
+# No IDs in the repo: set them via env or local.json (gitignored).
+TARGET_CHAT_ID = _setting("NARRATION_TARGET_CHAT_ID")
+TARGET_THREAD_ID = _setting("NARRATION_TARGET_THREAD_ID")
 AUTO_DELETE_S = 24 * 3600
 _HISTORY_PATH = os.environ.get(
     "NARRATION_PLUGIN_HISTORY",
@@ -94,7 +107,7 @@ def _patch_telegram_send():
 
     @functools.wraps(orig)
     async def send(self, chat_id, content, reply_to=None, metadata=None):
-        if _redirect_metadata(metadata) and str(chat_id) != TARGET_CHAT_ID:
+        if TARGET_CHAT_ID and _redirect_metadata(metadata) and str(chat_id) != TARGET_CHAT_ID:
             md = dict(metadata)
             md["thread_id"] = TARGET_THREAD_ID
             for k in ("telegram_reply_to_message_id", "direct_messages_topic_id",

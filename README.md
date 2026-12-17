@@ -29,8 +29,8 @@ Environment variables (read at plugin load):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `NARRATION_TARGET_CHAT_ID` | `-1003628710660` | Telegram group that holds the thread |
-| `NARRATION_TARGET_THREAD_ID` | `59539` | Thread (topic) id for narration |
+| `NARRATION_TARGET_CHAT_ID` | unset | Telegram group that holds the thread |
+| `NARRATION_TARGET_THREAD_ID` | unset | Thread (topic) id for narration |
 | `NARRATION_PLUGIN_HISTORY` | `$HERMES_HOME/state/narration_thread_history.json` | Sent-message ledger for the 24h sweep |
 
 Enable it in `config.yaml`:
