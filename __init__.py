@@ -1,0 +1,122 @@
+"""Redirect interim assistant narration to a dedicated Telegram thread.
+
+Hermes delivers interim assistant text (commentary emitted before a tool call)
+to the conversation chat with ``metadata["_interim_send"] = True``. This plugin
+rewrites those sends to a dedicated thread so the conversation stays clean,
+while the turn's final answer still goes to the original chat.
+
+Messages sent to the thread are recorded and deleted after 24h, mirroring
+progress-thread-redirect's sweep.
+"""
+
+import asyncio
+import functools
+import json
+import os
+import time
+
+TARGET_CHAT_ID = os.environ.get("NARRATION_TARGET_CHAT_ID", "-1003628710660")
+TARGET_THREAD_ID = os.environ.get("NARRATION_TARGET_THREAD_ID", "59539")
+AUTO_DELETE_S = 24 * 3600
+_HISTORY_PATH = os.environ.get(
+    "NARRATION_PLUGIN_HISTORY",
+    os.path.join(os.environ.get("HERMES_HOME", "/opt/data"), "state", "narration_thread_history.json"),
+)
+
+_deleted_mids = set()
+
+
+def _load_history():
+    try:
+        with open(_HISTORY_PATH) as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+
+def _trim_history(h):
+    cutoff = time.time() - 2 * AUTO_DELETE_S
+    return [e for e in h if float(e.get("sent_ts", 0)) >= cutoff][-5000:]
+
+
+def _append_history(mid, ts):
+    try:
+        h = _load_history()
+        h.append({"message_id": str(mid), "sent_ts": ts})
+        os.makedirs(os.path.dirname(_HISTORY_PATH), exist_ok=True)
+        with open(_HISTORY_PATH, "w") as f:
+            json.dump(_trim_history(h), f)
+    except Exception:
+        pass
+
+
+async def _sweep_expired(adapter):
+    """Delete recorded narration messages older than AUTO_DELETE_S."""
+    now = time.time()
+    h = _load_history()
+    stale = [e for e in h if now - float(e.get("sent_ts", 0)) >= AUTO_DELETE_S]
+    if not stale:
+        return 0
+    deleted = 0
+    for e in stale:
+        mid = e.get("message_id")
+        if not mid or mid in _deleted_mids:
+            continue
+        try:
+            ok = bool(await adapter.delete_message(chat_id=TARGET_CHAT_ID, message_id=mid))
+            if ok:
+                _deleted_mids.add(mid)
+                deleted += 1
+        except Exception:
+            pass
+    keep = [e for e in h if str(e.get("message_id")) not in _deleted_mids]
+    try:
+        with open(_HISTORY_PATH, "w") as f:
+            json.dump(_trim_history(keep), f)
+    except Exception:
+        pass
+    return deleted
+
+
+def _redirect_metadata(metadata):
+    """True when this send is interim narration that belongs in the thread."""
+    if not metadata:
+        return False
+    return bool(metadata.get("_interim_send"))
+
+
+def _patch_telegram_send():
+    from plugins.platforms.telegram.adapter import TelegramAdapter
+
+    orig = TelegramAdapter.send
+    if getattr(orig, "_narration_thread_redirect_patched", False):
+        return
+
+    @functools.wraps(orig)
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        if _redirect_metadata(metadata) and str(chat_id) != TARGET_CHAT_ID:
+            md = dict(metadata)
+            md["thread_id"] = TARGET_THREAD_ID
+            for k in ("telegram_reply_to_message_id", "direct_messages_topic_id",
+                      "telegram_dm_topic_reply_fallback"):
+                md.pop(k, None)
+            result = await orig(self, TARGET_CHAT_ID, content, None, md)
+            mid = getattr(result, "message_id", None)
+            if getattr(result, "success", False) and mid:
+                _append_history(mid, time.time())
+                try:
+                    await _sweep_expired(self)
+                except Exception:
+                    pass
+            return result
+        return await orig(self, chat_id, content, reply_to, metadata)
+
+    send._narration_thread_redirect_patched = True
+    TelegramAdapter.send = send
+
+
+def register(ctx) -> None:
+    _patch_telegram_send()
+
+
+__all__ = ["register"]

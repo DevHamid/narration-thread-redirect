@@ -1,0 +1,13 @@
+name: narration-thread-redirect
+label: Narration Thread Redirect
+kind: standalone
+version: 1.0.0
+author: shifu
+description: >
+  Sends interim assistant narration ("Let me verify…", commentary between tool
+  calls) to a dedicated Telegram thread instead of the conversation chat, while
+  the final answer still lands in the chat. Narration messages are recorded and
+  swept after 24 hours, mirroring progress-thread-redirect.
+requires_hermes: ">=0.21.0"
+provides_tools: []
+provides_hooks: []
