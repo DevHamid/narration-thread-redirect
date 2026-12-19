@@ -128,8 +128,58 @@ def _patch_telegram_send():
     TelegramAdapter.send = send
 
 
+_IMPLICIT_INTERIM_FLAG = "_narration_interim_active"
+
+
+def _patch_transport_interim():
+    """Stamp ``_interim_send`` on tool-boundary (preamble) stream sends.
+
+    The core transports ``_first_send`` / ``_try_fresh_final`` build their own
+    metadata and never set ``_interim_send``, so interim text finalized at a tool
+    boundary (``is_turn_final=False``) lands in the DM as a full message.  We wrap
+    ``_send_or_edit`` to mark the implicit-interim scope and ``_metadata_for_send``
+    to add the marker inside it -- the existing Telegram send wrapper then redirects
+    these to the narration thread.  Real turn finals (``is_turn_final=True``) are
+    untouched.
+    """
+    try:
+        from gateway.stream_consumer_transport import StreamTransportMixin
+    except Exception:
+        return
+
+    if getattr(StreamTransportMixin._send_or_edit, "_narration_transport_patched", False):
+        return
+
+    _orig_send_or_edit = StreamTransportMixin._send_or_edit
+    _orig_metadata_for_send = StreamTransportMixin._metadata_for_send
+
+    async def _send_or_edit(self, text, *, finalize=False, is_turn_final=True, redacted=False):
+        if not is_turn_final:
+            setattr(self, _IMPLICIT_INTERIM_FLAG, True)
+            try:
+                return await _orig_send_or_edit(
+                    self, text, finalize=finalize, is_turn_final=is_turn_final,
+                    redacted=redacted)
+            finally:
+                setattr(self, _IMPLICIT_INTERIM_FLAG, False)
+        return await _orig_send_or_edit(
+            self, text, finalize=finalize, is_turn_final=is_turn_final,
+            redacted=redacted)
+
+    def _metadata_for_send(self, *, final=False, expect_edits=False):
+        meta = _orig_metadata_for_send(self, final=final, expect_edits=expect_edits) or {}
+        if getattr(self, _IMPLICIT_INTERIM_FLAG, False):
+            meta["_interim_send"] = True
+        return meta or None
+
+    _send_or_edit._narration_transport_patched = True
+    StreamTransportMixin._send_or_edit = _send_or_edit
+    StreamTransportMixin._metadata_for_send = _metadata_for_send
+
+
 def register(ctx) -> None:
     _patch_telegram_send()
+    _patch_transport_interim()
 
 
 __all__ = ["register"]
