@@ -10,9 +10,11 @@ progress-thread-redirect's sweep.
 """
 
 import asyncio
+import contextvars
 import functools
 import json
 import os
+import sys
 import time
 
 def _setting(name, default=""):
@@ -107,7 +109,9 @@ def _patch_telegram_send():
 
     @functools.wraps(orig)
     async def send(self, chat_id, content, reply_to=None, metadata=None):
-        if TARGET_CHAT_ID and _redirect_metadata(metadata) and str(chat_id) != TARGET_CHAT_ID:
+        _scoped_interim = _INTERIM_SCOPE.get()
+        if (TARGET_CHAT_ID and (_redirect_metadata(metadata) or _scoped_interim)
+                and str(chat_id) != TARGET_CHAT_ID):
             md = dict(metadata)
             md["thread_id"] = TARGET_THREAD_ID
             for k in ("telegram_reply_to_message_id", "direct_messages_topic_id",
@@ -128,53 +132,81 @@ def _patch_telegram_send():
     TelegramAdapter.send = send
 
 
-_IMPLICIT_INTERIM_FLAG = "_narration_interim_active"
+import contextvars
+
+# True only while the stream transport is finalizing a TOOL-BOUNDARY preamble
+# (``_push_update`` with ``is_turn_final=False``).  ContextVar so the awaited
+# adapter.send inside that call sees it, without leaking into sibling tasks.
+_INTERIM_SCOPE: contextvars.ContextVar = contextvars.ContextVar(
+    "narration_interim_scope", default=False)
+
+# Which caller means "tool-boundary preamble".  ``_seal_overflow_heads`` also
+# sends with is_turn_final=False but that text is part of a long ANSWER being
+# split across messages -- redirecting it would tear the answer in two.
+_PREAMBLE_CALLERS = frozenset({"_push_update"})
+
+_PATCH_STATE = os.path.join(
+    os.environ.get("HERMES_HOME", "/opt/data"), "state", "narration_patch.json")
+
+
+def _record_patch_state(**extra):
+    """Write pid/ts so a live process can be proven to hold the patch."""
+    try:
+        os.makedirs(os.path.dirname(_PATCH_STATE), exist_ok=True)
+        data = {"pid": os.getpid(), "ts": time.time()}
+        data.update(extra)
+        with open(_PATCH_STATE, "w") as f:
+            json.dump(data, f)
+    except Exception:
+        pass
 
 
 def _patch_transport_interim():
-    """Stamp ``_interim_send`` on tool-boundary (preamble) stream sends.
+    """Redirect tool-boundary preambles to the narration thread.
 
-    The core transports ``_first_send`` / ``_try_fresh_final`` build their own
-    metadata and never set ``_interim_send``, so interim text finalized at a tool
-    boundary (``is_turn_final=False``) lands in the DM as a full message.  We wrap
-    ``_send_or_edit`` to mark the implicit-interim scope and ``_metadata_for_send``
-    to add the marker inside it -- the existing Telegram send wrapper then redirects
-    these to the narration thread.  Real turn finals (``is_turn_final=True``) are
-    untouched.
+    Preambles ("Root cause isolated. Now fixing the blocker:") are finalized at
+    each tool boundary through ``_send_or_edit(..., is_turn_final=False)``, whose
+    send metadata never carries ``_interim_send`` -- so the Telegram wrapper below
+    never sees them and every tool call posts a full message.  We mark that exact
+    scope and let the send wrapper redirect it.
+
+    Deliberately NOT redirected: ``_seal_overflow_heads`` (a long answer split
+    across messages) and turn finals.
     """
     try:
         from gateway.stream_consumer_transport import StreamTransportMixin
-    except Exception:
+    except Exception as e:
+        _record_patch_state(transport_patched=False, error=repr(e))
         return
 
     if getattr(StreamTransportMixin._send_or_edit, "_narration_transport_patched", False):
+        _record_patch_state(transport_patched=True, already=True)
         return
 
     _orig_send_or_edit = StreamTransportMixin._send_or_edit
-    _orig_metadata_for_send = StreamTransportMixin._metadata_for_send
 
     async def _send_or_edit(self, text, *, finalize=False, is_turn_final=True, redacted=False):
+        caller = ""
         if not is_turn_final:
-            setattr(self, _IMPLICIT_INTERIM_FLAG, True)
+            try:
+                caller = sys._getframe(1).f_code.co_name
+            except Exception:
+                caller = ""
+        if caller in _PREAMBLE_CALLERS:
+            token = _INTERIM_SCOPE.set(True)
             try:
                 return await _orig_send_or_edit(
                     self, text, finalize=finalize, is_turn_final=is_turn_final,
                     redacted=redacted)
             finally:
-                setattr(self, _IMPLICIT_INTERIM_FLAG, False)
+                _INTERIM_SCOPE.reset(token)
         return await _orig_send_or_edit(
             self, text, finalize=finalize, is_turn_final=is_turn_final,
             redacted=redacted)
 
-    def _metadata_for_send(self, *, final=False, expect_edits=False):
-        meta = _orig_metadata_for_send(self, final=final, expect_edits=expect_edits) or {}
-        if getattr(self, _IMPLICIT_INTERIM_FLAG, False):
-            meta["_interim_send"] = True
-        return meta or None
-
     _send_or_edit._narration_transport_patched = True
     StreamTransportMixin._send_or_edit = _send_or_edit
-    StreamTransportMixin._metadata_for_send = _metadata_for_send
+    _record_patch_state(transport_patched=True, already=False)
 
 
 def register(ctx) -> None:
