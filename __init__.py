@@ -100,36 +100,55 @@ def _redirect_metadata(metadata):
     return bool(metadata.get("_interim_send"))
 
 
+def _telegram_adapter_classes():
+    """Return the TelegramAdapter class(es) actually importable in this process."""
+    classes = []
+    seen = set()
+    for name in (
+        "plugins.platforms.telegram.adapter",
+        "hermes_plugins.platforms__telegram.adapter",
+    ):
+        try:
+            import importlib
+            mod = importlib.import_module(name)
+        except Exception:
+            continue
+        cls = getattr(mod, "TelegramAdapter", None)
+        if cls is not None and id(cls) not in seen:
+            seen.add(id(cls))
+            classes.append(cls)
+    return classes
+
+
 def _patch_telegram_send():
-    from plugins.platforms.telegram.adapter import TelegramAdapter
+    for TelegramAdapter in _telegram_adapter_classes():
+        orig = getattr(TelegramAdapter, "send", None)
+        if orig is None or getattr(orig, "_narration_thread_redirect_patched", False):
+            continue
 
-    orig = TelegramAdapter.send
-    if getattr(orig, "_narration_thread_redirect_patched", False):
-        return
+        @functools.wraps(orig)
+        async def send(self, chat_id, content, reply_to=None, metadata=None):
+            _scoped_interim = _INTERIM_SCOPE.get()
+            if (TARGET_CHAT_ID and (_redirect_metadata(metadata) or _scoped_interim)
+                    and str(chat_id) != TARGET_CHAT_ID):
+                md = dict(metadata)
+                md["thread_id"] = TARGET_THREAD_ID
+                for k in ("telegram_reply_to_message_id", "direct_messages_topic_id",
+                          "telegram_dm_topic_reply_fallback"):
+                    md.pop(k, None)
+                result = await orig(self, TARGET_CHAT_ID, content, None, md)
+                mid = getattr(result, "message_id", None)
+                if getattr(result, "success", False) and mid:
+                    _append_history(mid, time.time())
+                    try:
+                        await _sweep_expired(self)
+                    except Exception:
+                        pass
+                return result
+            return await orig(self, chat_id, content, reply_to, metadata)
 
-    @functools.wraps(orig)
-    async def send(self, chat_id, content, reply_to=None, metadata=None):
-        _scoped_interim = _INTERIM_SCOPE.get()
-        if (TARGET_CHAT_ID and (_redirect_metadata(metadata) or _scoped_interim)
-                and str(chat_id) != TARGET_CHAT_ID):
-            md = dict(metadata)
-            md["thread_id"] = TARGET_THREAD_ID
-            for k in ("telegram_reply_to_message_id", "direct_messages_topic_id",
-                      "telegram_dm_topic_reply_fallback"):
-                md.pop(k, None)
-            result = await orig(self, TARGET_CHAT_ID, content, None, md)
-            mid = getattr(result, "message_id", None)
-            if getattr(result, "success", False) and mid:
-                _append_history(mid, time.time())
-                try:
-                    await _sweep_expired(self)
-                except Exception:
-                    pass
-            return result
-        return await orig(self, chat_id, content, reply_to, metadata)
-
-    send._narration_thread_redirect_patched = True
-    TelegramAdapter.send = send
+        send._narration_thread_redirect_patched = True
+        TelegramAdapter.send = send
 
 
 import contextvars
