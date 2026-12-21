@@ -170,14 +170,20 @@ def _patch_telegram_send():
             _log_send(cls=TelegramAdapter.__module__, chat=str(chat_id),
                       thread=_thread_in,
                       interim_marker=bool(md_in.get("_interim_send")),
+                      notify=bool(md_in.get("notify")),
                       scope=bool(_scoped_interim),
                       text=str(content)[:60])
             # Narration belongs in the narration thread even when the session
             # itself lives in another topic of the same group.
             _progress_thread = _thread_in in _PROGRESS_THREADS
             _omh_recall = str(content).lstrip().startswith("🧠 OMH —")
+            # In a DM only the final answer belongs; anything that is not flagged
+            # notify=True is mid-turn narration and goes to the narration thread.
+            _dm_non_final = (str(chat_id) in _DM_CHATS and not md_in.get("notify")
+                             and len(str(content)) <= 400)  # long text = answer, keep in DM
             if (TARGET_CHAT_ID and not _progress_thread
-                    and (_redirect_metadata(metadata) or _scoped_interim or _omh_recall)
+                    and (_redirect_metadata(metadata) or _scoped_interim
+                         or _omh_recall or _dm_non_final)
                     and not _already):
                 md = dict(metadata)
                 md["thread_id"] = TARGET_THREAD_ID
@@ -216,7 +222,7 @@ _INTERIM_SCOPE: contextvars.ContextVar = contextvars.ContextVar(
 # split across messages -- redirecting it would tear the answer in two.
 _PREAMBLE_CALLERS = frozenset({"_push_update"})
 
-_PATCH_VERSION = 10
+_PATCH_VERSION = 13
 
 _PATCH_STATE = os.path.join(
     os.environ.get("HERMES_HOME", "/opt/data"), "state", "narration_patch.json")
@@ -418,6 +424,7 @@ def _patch_telegram_draft():
 
 # Status lines the gateway/plugins emit mid-turn without the interim marker.
 _PROGRESS_THREADS = frozenset({"3235"})  # progress plugin owns these sends
+_DM_CHATS = frozenset({"410848670"})  # finals only; narration goes to the thread
 
 
 def _patch_send_commentary():
