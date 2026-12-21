@@ -174,7 +174,8 @@ def _patch_telegram_send():
                       text=str(content)[:60])
             # Narration belongs in the narration thread even when the session
             # itself lives in another topic of the same group.
-            if (TARGET_CHAT_ID and (_redirect_metadata(metadata) or _scoped_interim)
+            if (TARGET_CHAT_ID and (_redirect_metadata(metadata) or _scoped_interim
+                                    or _looks_like_status(str(content)))
                     and not _already):
                 md = dict(metadata)
                 md["thread_id"] = TARGET_THREAD_ID
@@ -213,7 +214,7 @@ _INTERIM_SCOPE: contextvars.ContextVar = contextvars.ContextVar(
 # split across messages -- redirecting it would tear the answer in two.
 _PREAMBLE_CALLERS = frozenset({"_push_update"})
 
-_PATCH_VERSION = 7
+_PATCH_VERSION = 8
 
 _PATCH_STATE = os.path.join(
     os.environ.get("HERMES_HOME", "/opt/data"), "state", "narration_patch.json")
@@ -413,10 +414,55 @@ def _patch_telegram_draft():
         TelegramAdapter.send_draft = send_draft
 
 
+# Status lines the gateway/plugins emit mid-turn without the interim marker.
+_STATUS_PREFIXES = ("🧠 OMH —", "⏳ Goal", "▶ Goal", "✅ Background task", "⚠️ Model fallback")
+
+
+def _looks_like_status(text: str) -> bool:
+    head = (text or "").lstrip()
+    return any(head.startswith(p) for p in _STATUS_PREFIXES)
+
+
+def _patch_send_commentary():
+    """Commentary (assistant text before a tool call) is narration by definition.
+
+    ``_send_commentary`` is the only place that delivers it, and its own metadata
+    marker is not always stamped, so redirect here rather than in the adapter.
+    """
+    try:
+        from gateway.stream_consumer_fallback import StreamFallbackMixin
+    except Exception as e:
+        _record_patch_state(commentary_patched=False, commentary_error=repr(e)[:120])
+        return
+    orig = getattr(StreamFallbackMixin, "_send_commentary", None)
+    if orig is None:
+        return
+    if getattr(orig, "_narration_commentary_version", 0) == _PATCH_VERSION:
+        return
+    prev = getattr(orig, "_narration_orig", None)
+    if prev is not None:
+        orig = prev
+
+    @functools.wraps(orig)
+    async def _send_commentary(self, text):
+        adapter = getattr(self, "adapter", None)
+        if TARGET_CHAT_ID and adapter is not None and _is_telegram(adapter):
+            body = (self._clean_for_display(text) if hasattr(self, "_clean_for_display") else text) or ""
+            body = body.strip()
+            if body and not _is_duplicate(body) and await _post_narration(adapter, body):
+                return True
+        return await orig(self, text)
+
+    _send_commentary._narration_commentary_version = _PATCH_VERSION
+    _send_commentary._narration_orig = orig
+    StreamFallbackMixin._send_commentary = _send_commentary
+
+
 def register(ctx) -> None:
     _patch_telegram_send()
     _patch_telegram_draft()
     _patch_relay_send()
+    _patch_send_commentary()
     _patch_transport_interim()
 
 
