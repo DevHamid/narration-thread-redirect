@@ -174,8 +174,9 @@ def _patch_telegram_send():
                       text=str(content)[:60])
             # Narration belongs in the narration thread even when the session
             # itself lives in another topic of the same group.
-            if (TARGET_CHAT_ID and (_redirect_metadata(metadata) or _scoped_interim
-                                    or _looks_like_status(str(content)))
+            _progress_thread = _thread_in in _PROGRESS_THREADS
+            if (TARGET_CHAT_ID and not _progress_thread
+                    and (_redirect_metadata(metadata) or _scoped_interim)
                     and not _already):
                 md = dict(metadata)
                 md["thread_id"] = TARGET_THREAD_ID
@@ -214,7 +215,7 @@ _INTERIM_SCOPE: contextvars.ContextVar = contextvars.ContextVar(
 # split across messages -- redirecting it would tear the answer in two.
 _PREAMBLE_CALLERS = frozenset({"_push_update"})
 
-_PATCH_VERSION = 8
+_PATCH_VERSION = 9
 
 _PATCH_STATE = os.path.join(
     os.environ.get("HERMES_HOME", "/opt/data"), "state", "narration_patch.json")
@@ -415,12 +416,7 @@ def _patch_telegram_draft():
 
 
 # Status lines the gateway/plugins emit mid-turn without the interim marker.
-_STATUS_PREFIXES = ("🧠 OMH —", "⏳ Goal", "▶ Goal", "✅ Background task", "⚠️ Model fallback")
-
-
-def _looks_like_status(text: str) -> bool:
-    head = (text or "").lstrip()
-    return any(head.startswith(p) for p in _STATUS_PREFIXES)
+_PROGRESS_THREADS = frozenset({"3235"})  # progress plugin owns these sends
 
 
 def _patch_send_commentary():
