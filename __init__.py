@@ -175,8 +175,9 @@ def _patch_telegram_send():
             # Narration belongs in the narration thread even when the session
             # itself lives in another topic of the same group.
             _progress_thread = _thread_in in _PROGRESS_THREADS
+            _omh_recall = str(content).lstrip().startswith("🧠 OMH —")
             if (TARGET_CHAT_ID and not _progress_thread
-                    and (_redirect_metadata(metadata) or _scoped_interim)
+                    and (_redirect_metadata(metadata) or _scoped_interim or _omh_recall)
                     and not _already):
                 md = dict(metadata)
                 md["thread_id"] = TARGET_THREAD_ID
@@ -215,7 +216,7 @@ _INTERIM_SCOPE: contextvars.ContextVar = contextvars.ContextVar(
 # split across messages -- redirecting it would tear the answer in two.
 _PREAMBLE_CALLERS = frozenset({"_push_update"})
 
-_PATCH_VERSION = 9
+_PATCH_VERSION = 10
 
 _PATCH_STATE = os.path.join(
     os.environ.get("HERMES_HOME", "/opt/data"), "state", "narration_patch.json")
